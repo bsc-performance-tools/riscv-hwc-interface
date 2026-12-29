@@ -3,6 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#ifdef __linux__
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/perf_event.h>
+#endif
 
 #include <papi.h>
 
@@ -137,26 +143,69 @@ void CSR_Configure(char **cnt)
 	CSR_configure(hwc_events);
 }
 
-volatile
+#if defined(__linux__)
+static int
+rv_perf_counter_open(uint32_t type, uint64_t config)
+{
+	struct perf_event_attr pe;
+	memset(&pe, 0, sizeof(pe));
+	pe.type = type;
+	pe.size = sizeof(pe);
+	pe.config = config;
+	pe.disabled = 0;
+	pe.exclude_kernel = 1;
+	pe.exclude_hv = 1;
+	return (int)syscall(__NR_perf_event_open, &pe, 0, -1, -1, 0);
+}
+
+static uint64_t
+rv_read_perf_or_fallback(int *fd_cache, uint32_t type, uint64_t config, int use_clock_fallback)
+{
+	uint64_t val = 0;
+	if (*fd_cache == -2) {
+		*fd_cache = rv_perf_counter_open(type, config);
+	}
+	if (*fd_cache >= 0 && read(*fd_cache, &val, sizeof(val)) == (ssize_t)sizeof(val)) {
+		return val;
+	}
+	if (use_clock_fallback) {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+			return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+		}
+	}
+	return 0;
+}
+#endif
+
 static inline uint64_t
 read_cycles()
 {
+#if defined(__linux__)
+	static int cycles_fd = -2;
+	return rv_read_perf_or_fallback(&cycles_fd, PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, 1);
+#else
 	uint64_t tmp;
 
 	__asm__ __volatile__("rdcycle %0" : "=r"(tmp));
 
 	return tmp;
+#endif
 }
 
-volatile
 static inline uint64_t
 read_instret()
 {
+#if defined(__linux__)
+	static int instret_fd = -2;
+	return rv_read_perf_or_fallback(&instret_fd, PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, 0);
+#else
 	uint64_t tmp;
 
 	__asm__ __volatile__("rdinstret %0" : "=r"(tmp));
 
 	return tmp;
+#endif
 }
 
 static long long i_hwc_values[FIXED_HWC] = { 0, 0 };
